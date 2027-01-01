@@ -1,6 +1,27 @@
+import { validateChatRequest } from './validate.mjs';
+
 export async function POST(request) {
+  let body;
   try {
-    const { messages, mode } = await request.json();
+    body = await request.json();
+  } catch {
+    return Response.json({ error: 'Request body must be valid JSON.' }, { status: 400 });
+  }
+
+  const validated = validateChatRequest(body);
+  if (!validated.ok) {
+    return Response.json({ error: validated.error }, { status: validated.status });
+  }
+  const { messages, mode } = validated;
+
+  if (!process.env.DEEPSEEK_API_KEY) {
+    return Response.json(
+      { error: 'Chat service is not configured on the server.' },
+      { status: 503 }
+    );
+  }
+
+  try {
 
     const systemPrompt = `أنت مهندس برمجيات خبير يعمل كمساعد برمجي ذكي. لديك خبرة واسعة في:
 
@@ -49,10 +70,12 @@ ${mode === 'optimize' ? 'المستخدم يريد تحسين كود. حلل ا�
     });
 
     if (!response.ok) {
-      const error = await response.text();
+      // Do not forward the upstream response body to the client: it can
+      // contain provider/account details. Log the status server-side only.
+      console.error(`DeepSeek API error: HTTP ${response.status}`);
       return Response.json(
-        { error: `DeepSeek API error: ${response.status} - ${error}` },
-        { status: response.status }
+        { error: 'The AI service is currently unavailable. Please try again later.' },
+        { status: response.status === 429 ? 429 : 502 }
       );
     }
 
@@ -60,7 +83,31 @@ ${mode === 'optimize' ? 'المستخدم يريد تحسين كود. حلل ا�
       async start(controller) {
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
+        const encoder = new TextEncoder();
         let buffer = '';
+
+        const processLine = (line) => {
+          const trimmed = line.trim();
+          if (!trimmed || !trimmed.startsWith('data:')) return;
+
+          const data = trimmed.slice(5).trim();
+          if (data === '[DONE]') {
+            controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+            return;
+          }
+
+          try {
+            const parsed = JSON.parse(data);
+            const content = parsed.choices?.[0]?.delta?.content;
+            if (content) {
+              controller.enqueue(
+                encoder.encode(`data: ${JSON.stringify({ content })}\n\n`)
+              );
+            }
+          } catch (e) {
+            // Skip malformed upstream chunks.
+          }
+        };
 
         try {
           while (true) {
@@ -70,33 +117,15 @@ ${mode === 'optimize' ? 'المستخدم يريد تحسين كود. حلل ا�
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split('\n');
             buffer = lines.pop() || '';
-
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed || !trimmed.startsWith('data: ')) continue;
-
-              const data = trimmed.slice(6);
-              if (data === '[DONE]') {
-                controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
-                continue;
-              }
-
-              try {
-                const parsed = JSON.parse(data);
-                const content = parsed.choices?.[0]?.delta?.content;
-                if (content) {
-                  controller.enqueue(
-                    new TextEncoder().encode(`data: ${JSON.stringify({ content })}\n\n`)
-                  );
-                }
-              } catch (e) {
-              }
-            }
+            for (const line of lines) processLine(line);
           }
+          // Flush any final line that arrived without a trailing newline;
+          // otherwise the last chunk of the answer would be dropped.
+          buffer += decoder.decode();
+          if (buffer) processLine(buffer);
+          controller.close();
         } catch (error) {
           controller.error(error);
-        } finally {
-          controller.close();
         }
       },
     });
@@ -109,8 +138,9 @@ ${mode === 'optimize' ? 'المستخدم يريد تحسين كود. حلل ا�
       },
     });
   } catch (error) {
+    console.error('Chat route error:', error);
     return Response.json(
-      { error: `Server error: ${error.message}` },
+      { error: 'Internal server error. Please try again later.' },
       { status: 500 }
     );
   }
